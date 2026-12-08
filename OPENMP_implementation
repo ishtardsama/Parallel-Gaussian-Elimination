@@ -1,0 +1,375 @@
+
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include <random>
+#include <iomanip>
+#include <fstream>
+#include <omp.h>
+
+using namespace std;
+
+bool gaussianElimination(
+    const vector<double>& inputA,
+    const vector<double>& inputB,
+    vector<double>& x,
+    int n,
+    bool useOpenMP,
+    int threads)
+{
+    vector<double> A = inputA;
+    vector<double> b = inputB;
+
+    for (int k = 0; k < n; k++)
+    {
+        int pivotRow = k;
+
+        for (int i = k + 1; i < n; i++)
+        {
+            if (abs(A[i * n + k]) >
+                abs(A[pivotRow * n + k]))
+            {
+                pivotRow = i;
+            }
+        }
+
+        if (abs(A[pivotRow * n + k]) < 1e-12)
+        {
+            return false;
+        }
+
+        if (pivotRow != k)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                swap(
+                    A[k * n + j],
+                    A[pivotRow * n + j]
+                );
+            }
+
+            swap(b[k], b[pivotRow]);
+        }
+
+        double pivot = A[k * n + k];
+
+        if (!useOpenMP)
+        {
+            for (int i = k + 1; i < n; i++)
+            {
+                double factor = A[i * n + k] / pivot;
+
+                A[i * n + k] = 0.0;
+
+                for (int j = k + 1; j < n; j++)
+                {
+                    A[i * n + j] -=
+                        factor * A[k * n + j];
+                }
+
+                b[i] -= factor * b[k];
+            }
+        }
+        else
+        {
+#pragma omp parallel for num_threads(threads) schedule(static)
+            for (int i = k + 1; i < n; i++)
+            {
+                double factor = A[i * n + k] / pivot;
+
+                A[i * n + k] = 0.0;
+
+                for (int j = k + 1; j < n; j++)
+                {
+                    A[i * n + j] -=
+                        factor * A[k * n + j];
+                }
+
+                b[i] -= factor * b[k];
+            }
+        }
+    }
+
+    x.assign(n, 0.0);
+
+    for (int i = n - 1; i >= 0; i--)
+    {
+        double sum = b[i];
+
+        for (int j = i + 1; j < n; j++)
+        {
+            sum -= A[i * n + j] * x[j];
+        }
+
+        if (abs(A[i * n + i]) < 1e-12)
+        {
+            return false;
+        }
+
+        x[i] = sum / A[i * n + i];
+    }
+
+    return true;
+}
+
+void generateMatrix(
+    int n,
+    vector<double>& A,
+    vector<double>& b,
+    vector<double>& expected)
+{
+    mt19937 generator(12345);
+
+    uniform_real_distribution<double> distribution(-1.0, 1.0);
+
+    A.resize(n * n);
+    b.assign(n, 0.0);
+    expected.resize(n);
+
+    for (int i = 0; i < n; i++)
+    {
+        expected[i] = i + 1;
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        double rowSum = 0.0;
+
+        for (int j = 0; j < n; j++)
+        {
+            if (i != j)
+            {
+                A[i * n + j] = distribution(generator);
+
+                rowSum += abs(A[i * n + j]);
+            }
+        }
+
+        A[i * n + i] = rowSum + 10.0;
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            b[i] += A[i * n + j] * expected[j];
+        }
+    }
+}
+
+double calculateError(
+    const vector<double>& result,
+    const vector<double>& expected)
+{
+    double maxError = 0.0;
+
+    for (int i = 0; i < (int)result.size(); i++)
+    {
+        maxError = max(
+            maxError,
+            abs(result[i] - expected[i])
+        );
+    }
+
+    return maxError;
+}
+
+double calculateMedian(vector<double> times)
+{
+    sort(times.begin(), times.end());
+
+    int size = (int)times.size();
+
+    if (size % 2 == 0)
+    {
+        return (times[size / 2 - 1] +
+            times[size / 2]) / 2.0;
+    }
+
+    return times[size / 2];
+}
+
+int main()
+{
+    omp_set_dynamic(0);
+
+    vector<int> matrixSizes = {
+        500, 750, 1000, 1250,
+        1500, 1750, 2000, 2250
+    };
+
+    vector<int> threadCounts = {
+        1, 2, 4, 8
+    };
+
+    const int repeats = 10;
+    const double tolerance = 1e-6;
+
+    cout << fixed << setprecision(6);
+
+    ofstream outputFile("OpenMP_Results.csv");
+
+    if (!outputFile.is_open())
+    {
+        cout << "Cannot create CSV file!\n";
+        return 1;
+    }
+
+    outputFile
+        << "Matrix Size,Threads,"
+        << "Sequential Median (ms),"
+        << "OpenMP Median (ms),"
+        << "Speedup,"
+        << "Efficiency (%),"
+        << "Maximum Error,"
+        << "Correctness\n";
+
+    for (int n : matrixSizes)
+    {
+        cout << "\nMatrix Size: "
+            << n << " x " << n << endl;
+
+        vector<double> A, b, expected;
+        vector<double> seqResult, ompResult;
+
+        generateMatrix(n, A, b, expected);
+
+        if (!gaussianElimination(
+            A, b, seqResult, n, false, 1))
+        {
+            cout << "Sequential warm-up failed!\n";
+            outputFile.close();
+            return 1;
+        }
+
+        double seqError =
+            calculateError(seqResult, expected);
+
+        if (seqError >= tolerance)
+        {
+            cout << "Sequential correctness FAILED!\n";
+            outputFile.close();
+            return 1;
+        }
+
+        vector<double> sequentialTimes;
+
+        for (int r = 0; r < repeats; r++)
+        {
+            double start = omp_get_wtime();
+
+            bool success = gaussianElimination(
+                A, b, seqResult, n, false, 1
+            );
+
+            double end = omp_get_wtime();
+
+            if (!success)
+            {
+                cout << "Sequential failed!\n";
+                outputFile.close();
+                return 1;
+            }
+
+            sequentialTimes.push_back(
+                (end - start) * 1000.0
+            );
+        }
+
+        double sequentialMedian =
+            calculateMedian(sequentialTimes);
+
+        cout << "Sequential Median: "
+            << sequentialMedian << " ms\n";
+
+        for (int threads : threadCounts)
+        {
+            vector<double> parallelTimes;
+
+            bool warmupOK = gaussianElimination(
+                A, b, ompResult, n, true, threads
+            );
+
+            if (!warmupOK)
+            {
+                cout << "OpenMP warm-up failed!\n";
+                outputFile.close();
+                return 1;
+            }
+
+            for (int r = 0; r < repeats; r++)
+            {
+                double start = omp_get_wtime();
+
+                bool success = gaussianElimination(
+                    A, b, ompResult, n, true, threads
+                );
+
+                double end = omp_get_wtime();
+
+                if (!success)
+                {
+                    cout << "OpenMP failed!\n";
+                    outputFile.close();
+                    return 1;
+                }
+
+                parallelTimes.push_back(
+                    (end - start) * 1000.0
+                );
+            }
+
+            double parallelMedian =
+                calculateMedian(parallelTimes);
+
+            double error =
+                calculateError(ompResult, expected);
+
+            bool correct = error < tolerance;
+
+            double speedup =
+                sequentialMedian / parallelMedian;
+
+            double efficiency =
+                (speedup / threads) * 100.0;
+
+            cout << "Threads: " << threads
+                << " | OpenMP Median: "
+                << parallelMedian << " ms"
+                << " | Speedup: " << speedup
+                << "x | Efficiency: " << efficiency
+                << "% | Error: " << error
+                << " | " << (correct ? "PASSED" : "FAILED")
+                << endl;
+
+            outputFile
+                << n << ","
+                << threads << ","
+                << sequentialMedian << ","
+                << parallelMedian << ","
+                << speedup << ","
+                << efficiency << ","
+                << error << ","
+                << (correct ? "PASSED" : "FAILED")
+                << "\n";
+
+            outputFile.flush();
+
+            if (!correct)
+            {
+                cout << "WARNING: Incorrect result!\n";
+                outputFile.close();
+                return 1;
+            }
+        }
+    }
+
+    outputFile.close();
+
+    cout << "\nAll experiments completed!\n";
+    cout << "Total experiments: 32\n";
+    cout << "Results saved in OpenMP_Results.csv\n";
+
+    return 0;
+}
